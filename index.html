@@ -163,6 +163,7 @@ tr:last-child td{border-bottom:none}
         <button class="btn btn-primary" style="width:auto;margin-top:0;padding:10px 16px" onclick="addChantier()">+</button>
       </div>
       <div id="chantier-tags" style="margin-top:10px"></div>
+      <button id="restore-chantiers" class="btn btn-secondary" style="display:none" onclick="restaurerListe('chantiers',document.querySelector('#chantier-card div').textContent.toLowerCase())">Annuler la dernière modification</button>
     </div>
   </div>
 </div>
@@ -179,26 +180,64 @@ let rows = [];
 let showArchives = false;
 let journalMode = 'detail';
 
+const CFG_URL = "https://qtpzxjxmgpohmealzjrp.supabase.co/rest/v1/config";
+let cfgOk = false;
+
+// Lit la liste à jour dans Supabase. Renvoie false si la lecture a échoué.
 async function loadCfg(){
   try{
-    const r = await fetch("https://qtpzxjxmgpohmealzjrp.supabase.co/rest/v1/config?select=*", {headers:H});
+    const r = await fetch(CFG_URL+"?select=*", {headers:H});
     const json = await r.json();
-    if(Array.isArray(json)){
-      json.forEach(row => {
-        if(row.cle==='ouvriers') cfg.ouvriers = JSON.parse(row.valeur);
-        if(row.cle==='chantiers') cfg.chantiers = JSON.parse(row.valeur);
-      });
-    }
-  }catch(e){}
+    if(!r.ok || !Array.isArray(json)) { cfgOk=false; return false; }
+    json.forEach(row => {
+      if(row.cle==='ouvriers') cfg.ouvriers = JSON.parse(row.valeur);
+      if(row.cle==='chantiers') cfg.chantiers = JSON.parse(row.valeur);
+    });
+    cfgOk = true; return true;
+  }catch(e){ cfgOk=false; return false; }
 }
 
-async function saveCfg(cle){
-  const valeur = JSON.stringify(cfg[cle]);
-  await fetch("https://qtpzxjxmgpohmealzjrp.supabase.co/rest/v1/config?cle=eq."+cle, {
+// Enregistre une liste, après avoir sauvegardé l'ancienne version (cle_sauvegarde).
+async function saveCfg(cle, ancienne){
+  if(ancienne && ancienne.length){
+    await fetch(CFG_URL+"?on_conflict=cle", {
+      method:'POST',
+      headers:{...H,'Prefer':'resolution=merge-duplicates,return=minimal'},
+      body: JSON.stringify({cle: cle+'_sauvegarde', valeur: JSON.stringify(ancienne)})
+    });
+  }
+  const r = await fetch(CFG_URL+"?cle=eq."+cle, {
     method:'PATCH',
     headers:{...H,'Prefer':'return=minimal'},
-    body: JSON.stringify({valeur})
+    body: JSON.stringify({valeur: JSON.stringify(cfg[cle])})
   });
+  return r.ok;
+}
+
+// Modifie une liste en partant TOUJOURS de la version à jour dans Supabase.
+async function modifierListe(cle, action){
+  const okLecture = await loadCfg();
+  if(!okLecture){ alert("Impossible de lire la liste dans la base. Rien n'a été modifié. Réessayez dans un instant."); renderConfig(); return false; }
+  const ancienne = cfg[cle].slice();
+  action(cfg[cle]);
+  if(ancienne.length>0 && cfg[cle].length===0){
+    if(!confirm("Attention : la liste va être entièrement vide. Continuer ?")){ cfg[cle]=ancienne; renderConfig(); return false; }
+  }
+  const ok = await saveCfg(cle, ancienne);
+  if(!ok){ alert("L'enregistrement a échoué. Rien n'a été modifié."); cfg[cle]=ancienne; }
+  populateSelects(); renderConfig();
+  return ok;
+}
+
+async function restaurerListe(cle, libelle){
+  try{
+    const r = await fetch(CFG_URL+"?select=valeur&cle=eq."+cle+"_sauvegarde", {headers:H});
+    const json = await r.json();
+    if(!Array.isArray(json) || !json.length){ alert("Aucune sauvegarde disponible."); return; }
+    const sauv = JSON.parse(json[0].valeur);
+    if(!confirm("Remettre la liste précédente des "+libelle+" ("+sauv.length+" éléments) ?")) return;
+    await modifierListe(cle, l=>{ l.splice(0, l.length, ...sauv); });
+  }catch(e){ alert("Restauration impossible."); }
 }
 function today(){ return new Date().toISOString().split('T')[0]; }
 function fmt(d){ if(!d)return''; const [y,m,j]=d.split('-'); return j+'/'+m+'/'+y; }
@@ -534,16 +573,19 @@ function renderSynthese(){
 }
 
 function renderConfig(){
+  const err = cfgOk ? '' : '<div class="msg-err" style="margin-top:8px">Liste non chargée (problème de connexion). Rafraîchissez la page.</div>';
+  const rb = document.getElementById('restore-chantiers'); if(rb) rb.style.display = isAdmin ? 'block' : 'none';
+  if(!cfgOk){ document.getElementById('ouvrier-tags').innerHTML=err; document.getElementById('chantier-tags').innerHTML=err; return; }
   document.getElementById('ouvrier-tags').innerHTML=cfg.ouvriers.map((o,i)=>
-    `<span class="tag">${o}<button class="del" onclick="delOuvrier(${i})">×</button></span>`).join('');
+    `<span class="tag">${o}<button class="del" onclick='delOuvrier(${JSON.stringify(o).replace(/'/g,"&#39;")})' >×</button></span>`).join('');
   document.getElementById('chantier-tags').innerHTML=cfg.chantiers.map((c,i)=>
-    `<span class="tag">${c}${isAdmin?`<button class="del" onclick="delChantier(${i})">×</button>`:''}</span>`).join('');
+    `<span class="tag">${c}${isAdmin?`<button class="del" onclick='delChantier(${JSON.stringify(c).replace(/'/g,"&#39;")})' >×</button>`:''}</span>`).join('');
 }
 
-async function addOuvrier(){const v=document.getElementById('new-ouvrier').value.trim();if(!v)return;cfg.ouvriers.push(v);await saveCfg('ouvriers');document.getElementById('new-ouvrier').value='';populateSelects();renderConfig();}
-async function delOuvrier(i){cfg.ouvriers.splice(i,1);await saveCfg('ouvriers');populateSelects();renderConfig();}
-async function addChantier(){const v=document.getElementById('new-chantier').value.trim();if(!v)return;cfg.chantiers.push(v);cfg.chantiers.sort((a,b)=>a.localeCompare(b,'fr'));await saveCfg('chantiers');document.getElementById('new-chantier').value='';populateSelects();renderConfig();}
-async function delChantier(i){cfg.chantiers.splice(i,1);await saveCfg('chantiers');populateSelects();renderConfig();}
+async function addOuvrier(){const v=document.getElementById('new-ouvrier').value.trim();if(!v)return;if(await modifierListe('ouvriers',l=>{if(!l.includes(v))l.push(v);}))document.getElementById('new-ouvrier').value='';}
+async function delOuvrier(nom){if(!confirm('Retirer '+nom+' de la liste ?'))return;await modifierListe('ouvriers',l=>{const i=l.indexOf(nom);if(i>=0)l.splice(i,1);});}
+async function addChantier(){const v=document.getElementById('new-chantier').value.trim();if(!v)return;if(await modifierListe('chantiers',l=>{if(!l.includes(v))l.push(v);l.sort((a,b)=>a.localeCompare(b,'fr'));}))document.getElementById('new-chantier').value='';}
+async function delChantier(nom){if(!confirm('Retirer '+nom+' de la liste ?'))return;await modifierListe('chantiers',l=>{const i=l.indexOf(nom);if(i>=0)l.splice(i,1);});}
 
 function exportCSV(){
   const exportRows=rows.filter(e=>!e.archive);
@@ -552,7 +594,7 @@ function exportCSV(){
   exportRows.forEach(e=>r.push([fmt(e.date),e.ouvrier,e.chantier,String(e.heures).replace('.',','),e.note||'']));
   const csv=r.map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(';')).join('\n');
   const a=document.createElement('a');
-  a.href='data:text/csv;charset=utf-8,\uFEFF'+encodeURIComponent(csv);
+  a.href='data:text/csv;charset=utf-8,﻿'+encodeURIComponent(csv);
   a.download='pointage.csv';a.click();
 }
 
@@ -564,7 +606,7 @@ async function showTab(name,btn){
   await load();
   if(name==='journal') renderJournal();
   if(name==='synthese') renderSynthese();
-  if(name==='config') renderConfig();
+  if(name==='config'){ await loadCfg(); populateSelects(); renderConfig(); }
   if(name==='saisie') renderDayTotal(document.getElementById('inp-date').value||today());
 }
 
